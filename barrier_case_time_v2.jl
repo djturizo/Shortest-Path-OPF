@@ -18,7 +18,7 @@ AUTO_RUN = false; # Flag to run a test case automatically on loading
 function run_case(case_dir::String;
     u_start=nothing, u_end=nothing,
     μ=1e-5, μ_large=0.0125, K=9, rng::MersenneTwister=MersenneTwister(),
-    print_str=false, print_K=false, disable_msgs=false)
+    print_str=false, print_K=false, disable_msgs=false, kkt_solver=:sparse_lu)
     # Parameters
     gamma = 0.1
     tol_outer = 1e-3
@@ -128,7 +128,7 @@ function run_case(case_dir::String;
         path_oracle(case_functions, get_pk(v))[1])
     v0, beta, v0_hist, _, path_data, total_iter = SP.get_feasible_path(case_data, u_start,
         u_end, tvec, tol_outer, tol_inner, tol_pf, iter_max_inner,
-        iter_max_pf, μ_large, nu_0, u0, true)
+        iter_max_pf, μ_large, nu_0, u0, true; kkt_solver)
     n_v0 = length(v0_hist)
 
     exit_flag = nothing
@@ -147,7 +147,7 @@ function run_case(case_dir::String;
         # Solve shortest path problem
         v, exit_flag, v_hist, _, iter = SP.get_shortest_path(case_functions,
             tvec, v0; tol_outer,
-            iter_max=iter_max_inner, μ, nu_0, save_hist=true, path_data)
+            iter_max=iter_max_inner, μ, nu_0, save_hist=true, path_data, kkt_solver)
         total_iter += iter
         found_feasible = true
     else
