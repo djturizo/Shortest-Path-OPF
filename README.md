@@ -36,7 +36,7 @@ julia --project=. -t2 test/runtests.jl
 julia --project=. -t2 benchmark/path.jl pglib_opf_case500_goc /path/to/upstream-checkout
 ```
 
-To test larger linear systems independently of nonlinear convergence, run `julia --project=. -t2 benchmark/newton_step.jl pglib_opf_case2383wp_k`. It replays two consecutive Newton systems and checks the backward error of each CPU method. Pass `--gpu` in the GPU environment to check cuDSS as well.
+To vary the length of the block chain, pass `--knots=31` to `benchmark/path.jl`. To test larger linear systems independently of nonlinear convergence, run `julia --project=. -t2 benchmark/newton_step.jl pglib_opf_case2383wp_k`. It replays two consecutive Newton systems and checks the backward error of each CPU method. Pass `--gpu` in the GPU environment to check cuDSS as well.
 
 An optional NVIDIA backend uses cuDSS with numerical matching and the same full-equation check. After instantiating the root project, instantiate the GPU environment with `julia --project=gpu -e "using Pkg; Pkg.instantiate()"`. Start Julia with `julia --project=gpu -t2` from the repository root and run the following. Use one solver instance for both stages of a path so cuDSS can reuse its analysis. [CUDSS.jl](https://github.com/exanauts/CUDSS.jl)
 

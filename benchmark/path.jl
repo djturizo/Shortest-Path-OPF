@@ -1,5 +1,5 @@
 # From the repository root:
-# julia --project=. -t2 benchmark/path.jl pglib_opf_case200_activ [upstream_checkout] [--gpu]
+# julia --project=. -t2 benchmark/path.jl pglib_opf_case200_activ [upstream_checkout] [--knots=31] [--gpu]
 using LinearAlgebra, Printf, Random, Statistics
 
 const ROOT = dirname(@__DIR__)
@@ -42,11 +42,13 @@ function solve_path(mod, case, grid, endpoints; kwargs...)
     return (; v, restoration, shortest)
 end
 
-function benchmark_case(name; baseline=false, gpu=false)
+function benchmark_case(name; baseline=false, gpu=false, interior_knots=9)
+    interior_knots >= 1 || throw(ArgumentError("A path needs at least one interior knot"))
     mod = ShortestPathOPF
     case = prepare_case(mod, name)
     endpoints = path_endpoints(case, name)
-    grid = collect(range(0.0, 1.0; length=11))  # Nine interior knots.
+    grid = collect(range(0.0, 1.0; length=interior_knots + 2))
+    @printf("%s, %d interior knots\n", name, interior_knots)
     runs = Pair{String,Function}[]
     if baseline
         upstream = Baseline.ShortestPathOPF
@@ -96,12 +98,17 @@ if abspath(PROGRAM_FILE) == @__FILE__
     Memento.setlevel!(PowerModels._LOGGER, "error")
     gpu = "--gpu" in ARGS
     args = filter(!=("--gpu"), ARGS)
-    1 <= length(args) <= 2 || error("Usage: path.jl CASE [upstream_checkout] [--gpu]")
+    interior_knots = 9
+    knots_arg = findfirst(startswith("--knots="), args)
+    if !isnothing(knots_arg)
+        interior_knots = parse(Int, chopprefix(popat!(args, knots_arg), "--knots="))
+    end
+    1 <= length(args) <= 2 || error("Usage: path.jl CASE [upstream_checkout] [--knots=N] [--gpu]")
     if length(args) == 2
         Base.include(Baseline, joinpath(abspath(args[2]), "shortest_path_v2.jl"))
     end
     if gpu
         include(joinpath(ROOT, "path_kkt_cudss.jl"))
     end
-    benchmark_case(args[1]; baseline=length(args) == 2, gpu)
+    benchmark_case(args[1]; baseline=length(args) == 2, gpu, interior_knots)
 end
