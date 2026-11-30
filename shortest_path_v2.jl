@@ -22,6 +22,9 @@ import .PowerFlowRectQC as QC
 global USE_PARALLEL = true
 const VERBOSE = !true
 
+include("path_kkt.jl")
+include("path_derivatives.jl")
+
 
 function fullprint(var)
     if VERBOSE
@@ -249,7 +252,7 @@ function load_case(case_dir::String, case_qc::Tuple,
         # Standard basis vector
         e_k = zeros(Float64, 2*n)
         e_k[k] = 1
-        J_k[k] = get_jac(e_k) - J_c
+        J_k[k] = SA.dropzeros!(get_jac(e_k) - J_c)
     end
     # J0 = J_c + sum(map((k) -> J_k[k]*qc_data.x0[k], 1:(2*n)))
     # fullprint(max(abs.(J0-qc_data.J0)...))
@@ -330,13 +333,19 @@ function make_functions(case::TestCase, tol_const::Union{Float64,Vector{Float64}
     ind_u = case.ind_u
     opf_u = case.opf_u
     opf_x = case.opf_x
-    # J_c = case.J_c
-    # J_k = case.J_k
     u_center = case.u_center
-    # Hpf = case.qc_data.Hpf
-    opf_u_H_sym = case.opf_u_H_sym
-    opf_x_H_sym = case.opf_x_H_sym
-    Hpf_sym = case.Hpf_sym
+    # The line search needs only values. A path may
+    # request its first derivatives at several points concurrently.
+    derivative_cache = Ref{PathDerivativeModel}()
+    derivative_lock = ReentrantLock()
+    function derivative_model()
+        lock(derivative_lock) do
+            if !isassigned(derivative_cache)
+                derivative_cache[] = _derivative_model(case)
+            end
+            return derivative_cache[]
+        end
+    end
 
     # Feasible set oracle
     df_du = SA.sparse(ind_u, 1:n_u, -1.0, 2*n, n_u)
@@ -347,38 +356,33 @@ function make_functions(case::TestCase, tol_const::Union{Float64,Vector{Float64}
         # Initialize variables
         n_con = n_opf_u + n_opf_x
         u_full = case.case_input(u, u0)
+        need_derivatives = first_iter || !isnothing(dual_z)
+        if need_derivatives
+            model = derivative_model()
+            quad_u, grad_u_full = _quadratic_value_gradient(model.grad_u, u_full)
+            quad_x, Dᵗx_gI = _quadratic_value_gradient(model.grad_x, x)
+        else
+            # The line search needs only the scalar quadratic forms.
+            quad_u = [dot(u_full, H, u_full) / 2 for H in opf_u.H]
+            quad_x = [dot(x, H, x) / 2 for H in opf_x.H]
+        end
+
+        # The leading voltage constraints are thermal limits on V² I².
+        # Keep quad_x (I² for those rows) for the product-rule Hessian below.
         cons = Vector{T}(undef, n_con)
-        Hu = Vector{Vector{T}}(undef, n_opf_u)
-        Hx = Vector{Vector{T}}(undef, n_opf_x)
-        # Evaluate constraints that depend on u
-        cons[1:n_opf_u] = functions.opf_u_c + opf_u.J*u_full
-        for j in 1:n_opf_u
-            Hu[j] = opf_u.H[j]*u_full
-            cons[j] += 0.5 * (u_full' * Hu[j])
-        end
-        # Evaluate constraints that depend on x
-        cons[(n_opf_u+1):(n_opf_u+n_opf_x)] = functions.opf_x_c + opf_x.J*x
-        for j in 1:n_opf_x
-            Hx[j] = opf_x.H[j]*x
-            quad_term = (x' * Hx[j])/2
+        cons[1:n_opf_u] = vec(functions.opf_u_c + opf_u.J * u_full) + quad_u
+        cons[n_opf_u+1:end] = functions.opf_x_c + opf_x.J * x
+        for j in eachindex(quad_x)
+            value = quad_x[j]
             if j <= n_rate_con
-                # Line rate, given as a I² limit. We convert it to a S² limit
-                # via multiplying by V²
                 bus = opf_x.rate_con_buses[j]
-                V2 = x[bus]^2 + x[n+bus]^2
-                quad_term *= V2
+                value *= x[bus]^2 + x[n+bus]^2
             end
-            cons[n_opf_u+j] += quad_term
+            cons[n_opf_u+j] += value
         end
-
-        # Evaluate power flow constraints
         pf_cons = case.pf_solver(u, u0, tol_pf, iter_max_pf, x, true)[1]
-
-        # Do not compute derivatives if duals were not provided and this is not the first
-        # iteration
-        if !first_iter && typeof(dual_z) <: Nothing
-            return (cons, pf_cons,
-                nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+        if !need_derivatives
+            return (cons, pf_cons, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
         end
 
         # If this is the first iteration we compute the derivatives using default values of
@@ -392,82 +396,19 @@ function make_functions(case::TestCase, tol_const::Union{Float64,Vector{Float64}
             dual_z = (-μ) ./ cons
         end
 
-        # Jacobian of constraints
-        # Compute the inequality Jacobians transposed and then transpose at then. This is
-        # cheaper.
+        # Each column of the transposed inequality Jacobian holds one gradient.
         Du_cE = copy(df_du)
         Dx_cE = case.get_jac(x)
 
-        # Hessian of constraints (D²u_cE is always the zero matrix)
-        D²u_gI = SA.spzeros(Float64, n_u, n_u)
-        # 'D²x_gI_pf' includes both inequality terms and power flow terms
-        D²x_gI_pf = SA.spzeros(Float64, 2*n, 2*n)
-
-        # Compute Hessian of power flow terms in Lagrangian
-        n_x = 2*n
-        for j = 1:n_x
-            D²x_gI_pf += Hpf_sym[j] * dual_pf[j]
+        Dᵗu_gI = grad_u_full[ind_u, :]
+        D²u_gI = _weighted_derivative(model.hess_u, view(dual_z, 1:n_opf_u))
+        x_duals = view(dual_z, n_opf_u+1:n_con)
+        weights = vcat(dual_pf, x_duals)
+        for (j, bus) in enumerate(opf_x.rate_con_buses)
+            weights[2*n+j] *= x[bus]^2 + x[n+bus]^2
         end
-
-        # Compute derivatives of constraints that depend on u.
-        # TODO: Check correctness of this
-        nzval = Vector{Vector{Float64}}(undef, n_opf_u)
-        rowval = Vector{Vector{Int64}}(undef, n_opf_u)
-        colptr = ones(Int64, n_opf_u+1)
-        for j in 1:n_opf_u
-            # Transposed Jacobian column
-            col_j = (Hu[j] + opf_u.J[j,:])[ind_u]
-            # Hessian
-            D²u_gI += opf_u_H_sym[j] * dual_z[j]
-            # Store transposed Jacobian column
-            nzval[j] = col_j.nzval
-            rowval[j] = col_j.nzind
-            colptr[j+1] = colptr[j] + length(col_j.nzval)
-        end
-        Dᵗu_gI = SA.SparseMatrixCSC{Float64,Int64}(n_u, n_opf_u,
-            colptr, vcat(rowval...), vcat(nzval...))
-
-        # Compute derivatives of constraints that depend on x
-        nzval = Vector{Vector{Float64}}(undef, n_opf_x)
-        rowval = Vector{Vector{Int64}}(undef, n_opf_x)
-        colptr = ones(Int64, n_opf_x+1)
-        for j in 1:n_opf_x
-            dg_dx = Hx[j] + opf_x.J[j,:]
-            if j <= n_rate_con
-                d2g_dx2 = copy(opf_x.H[j])
-                # Correct derivatives of line rates so that they correspond
-                # to S² rates instead of I² rates.
-                bus = opf_x.rate_con_buses[j]
-                I2 = (x' * dg_dx)/2 # line rate cons. do not have linear term
-                V2 = x[bus]^2 + x[n+bus]^2
-                # We need the gradient of I² to compute the Hessian correction
-                # TODO: is it worth it to only perform these operations on the lower
-                # triangular part of the Hessian?
-                d2g_dx2 .*= V2
-                d2g_dx2[:,bus] .+= (2*x[bus]) * dg_dx
-                d2g_dx2[:,n+bus] .+= (2*x[n+bus]) * dg_dx
-                d2g_dx2[bus,:] .+= (2*x[bus]) * dg_dx
-                d2g_dx2[n+bus,:] .+= (2*x[n+bus]) * dg_dx
-                d2g_dx2[bus,bus] += 2*I2
-                d2g_dx2[n+bus,n+bus] += 2*I2
-                # The Hessian is symmetric, so we only need the lower triangular part
-                d2g_dx2 = tril(d2g_dx2)
-                # Now we can correct the gradient
-                dg_dx .*= V2
-                dg_dx[bus] += 2*x[bus]*I2
-                dg_dx[n+bus] += 2*x[n+bus]*I2
-            else
-                d2g_dx2 = opf_x_H_sym[j]
-            end
-            # Update the Hessian
-            D²x_gI_pf += d2g_dx2 * dual_z[n_opf_u+j]
-            # Store transposed Jacobian column
-            nzval[j] = dg_dx.nzval
-            rowval[j] = dg_dx.nzind
-            colptr[j+1] = colptr[j] + length(dg_dx.nzval)
-        end
-        Dᵗx_gI = SA.SparseMatrixCSC{Float64,Int64}(2*n, n_opf_x,
-            colptr, vcat(rowval...), vcat(nzval...))
+        D²x_gI_pf = _weighted_derivative(model.hess_x, weights)
+        _line_rate_derivatives!(D²x_gI_pf, Dᵗx_gI, opf_x.rate_con_buses, x, quad_x, x_duals, n)
 
         # Compute derivatives wrt u over subspace, if provided
         if !(typeof(Q) <: Nothing || typeof(u_center) <: Nothing)
@@ -593,7 +534,8 @@ end
 
 function get_feasible_path(case::TestCase, u_start, u_end, tvec,
     tol_outer=1e-3, tol_inner=1e-6, tol_pf=1e-8, iter_max=100,
-    iter_max_pf=20, μ_large=1e-2, nu_0=1e-6, u0=nothing, save_hist=false)
+    iter_max_pf=20, μ_large=1e-2, nu_0=1e-6, u0=nothing, save_hist=false;
+    kkt_solver=:sparse_lu)
     if typeof(u0) <: Nothing
         # No input given
         u0 = case.qc_data.u0
@@ -652,7 +594,7 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
         beta_decrease = (1 - tol_beta) * beta
         v0, exit_flag, v_hist, path_data, iter = get_shortest_path(case_functions_relaxed,
             tvec, v0; tol_outer, iter_max=iter_max, μ=μ_large, nu_0, save_hist,
-            beta_decrease, beta=(η*beta), path_data)
+            beta_decrease, beta=(η*beta), path_data, kkt_solver)
         total_iter += iter
         if exit_flag == 0
             fullprint("Shortest path optimization did not succeed at this step.")
@@ -702,7 +644,8 @@ end
 
 function get_shortest_path(functions::CaseFunctions, tvec, v0;
     tol_outer=1e-3, alpha_min=1e-2, tol_comp=1e-6, iter_max=100, μ=1e-6,
-    nu_0=1e-6, save_hist=false, beta_decrease=-Inf, beta=nothing, path_data=nothing)
+    nu_0=1e-6, save_hist=false, beta_decrease=-Inf, beta=nothing, path_data=nothing,
+    kkt_solver=:sparse_lu)
     # Solver parameters
     c1_armijo = 1e-4
     rho_max = 100.0
@@ -775,9 +718,10 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
 
     # Declare vars that can be reused when repeating a step, so that they are not gc'ed after
     # a loop iteration.
-    ∇²v_J, ∇²v_ycE, ∇v_L, s, cE_pf_vec, ck, gI_vec, Dv_cE, Dv_gI, ∂J_∂pk, fk, ∂²J_∂pj∂pj,
-        ∂²ycE_∂pj∂pj, z_k, s_k, Dpk_gI, ∂cj_∂pj, ∂cj_∂pjm1, ∂²J_∂pjm1∂pj, ∂²ycE_∂pjm1∂pj =
-        (nothing for _ = 1:20)
+    ∇v_L, s, cE_pf_vec, ck, gI_vec, Dv_cE, ∂J_∂pk, fk, z_k, s_k, Dpk_gI, ∂cj_∂pj,
+        ∂cj_∂pjm1 = (nothing for _ = 1:13)
+    dim_block = 1 + dim_p + n_con + 2*n + n_con
+    objective_curvature = (2/(n_points-1)) .* wk[2:end]
 
     # Newton iteration
     exit_flag = 0::Int64
@@ -797,6 +741,7 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
     correct_inertia = false
     short_step_count = 0
     repeat_step = false
+    previous_factor = nothing
     iter = 0
     while iter < iter_max
         if !repeat_step
@@ -830,7 +775,6 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
             ∇v_gI = vcat(∇pk_gI...)
             # 'blockdiag' doesn't work with adjoint objects, so I gotta use 'cat' instead
             Dpk_gI = [cat(Du_gI[k], Dx_gI[k]; dims=(1,2)) for k = 1:(n_points-2)]
-            Dv_gI = SA.blockdiag(Dpk_gI...)
 
             # Compute consecutive corner differences over path
             dk = map((k) -> vcat(view(pk[k], 1:dim_u) - view(pk[k-1], 1:dim_u),
@@ -859,32 +803,10 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
             # Compute gradient of path equality constraints' Lagrangian term
             ∇v_cE = Dv_cE' * y[2:(end-1)]
 
-            # Compute Hessian blocks of path equality constraints' Lagrangian term. We compute
-            # only the lower triangular part, because the Hessian is symmetric
-            ∂²ycE_∂pjm1∂pj = map((k) -> SA.spdiagm(vcat(fill(2*wk[k]*(y[k] - y[k-1]), dim_u),
-                zeros(Float64, 2*n))), 2:n_points)
-            ∂²ycE_∂pj∂pj = ∂²ycE_∂pjm1∂pj[1:(end-1)] + ∂²ycE_∂pjm1∂pj[2:end]
-            ∂²ycE_∂pjm1∂pj = ∂²ycE_∂pjm1∂pj[2:(end-1)]
-            ∇²v_ycE_subdiag = SA.blockdiag(∂²ycE_∂pjm1∂pj...)
-            ∇²v_ycE = SA.blockdiag(∂²ycE_∂pj∂pj...) -
-                    [SA.spzeros(dim_p, (n_points-2)*dim_p);
-                    ∇²v_ycE_subdiag SA.spzeros((n_points-3)*dim_p, dim_p)]
-
             # Compute gradient of objective function
             ∂J_∂pk = map((k) -> (2/(n_points-1))*(wk[k]*dk[k] - wk[k+1]*dk[k+1]),
                 2:(n_points-1))
             ∂J_∂v = vcat(∂J_∂pk...)
-
-            # Build tridiagonal blocks for Hessian of objective function. We compute
-            # only the lower triangular part, because the Hessian is symmetric
-            ∂²J_∂pjm1∂pj = map((k) -> SA.spdiagm(vcat(fill((2/(n_points-1))*wk[k], dim_u),
-                zeros(Float64, 2*n))), 2:n_points)
-            ∂²J_∂pj∂pj = ∂²J_∂pjm1∂pj[1:(end-1)] + ∂²J_∂pjm1∂pj[2:end]
-            ∂²J_∂pjm1∂pj = ∂²J_∂pjm1∂pj[2:(end-1)]
-            ∇²v_J_subdiag = SA.blockdiag(∂²J_∂pjm1∂pj...)
-            ∇²v_J = SA.blockdiag(∂²J_∂pj∂pj...) -
-                    [SA.spzeros(dim_p, (n_points-2)*dim_p);
-                    ∇²v_J_subdiag SA.spzeros((n_points-3)*dim_p, dim_p)]
 
             # Compute gradient of Lagrangian
             ∇pk_cE_pf = [vcat(Du_cE_pf[k]' * dual_pf_k[k], Dx_cE_pf[k]' * dual_pf_k[k])
@@ -937,80 +859,22 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
         #     end
         end
 
-        # # Full Newton step
-        # # First we compute the Hessian
-        # ∇²pk_L = [SA.blockdiag(D²u_gI[k], D²x_gI_pf[k]) for k = 1:(n_points-2)]
-        # ∇²v_L = ∇²v_J + ∇²v_ycE + SA.blockdiag(∇²pk_L...)
-        # # Compute Jacobian of full set of equality constraints
-        # Dpk_cE_pf = [hcat(Du_cE_pf[k], Dx_cE_pf[k]) for k = 1:(n_points-2)]
-        # Dv_cE_pf = SA.blockdiag(Dpk_cE_pf...)
-        # # Build mismatch vector for Newton step
-        # Δf = [∇v_L; z - μ ./ s; cE_pf_vec; ck; gI_vec + s]
-        # # Build Newton matrix and compute step
-        # Σ = SA.spdiagm(z ./ s)
-        # M1 = SA.blockdiag(∇²v_L, Σ)
-        # M2 = [Dv_cE_pf SA.spzeros(size(Dv_cE_pf, 1), size(Σ, 2));
-        #       Dv_cE    SA.spzeros(size(Dv_cE, 1), size(Σ, 2));
-        #       Dv_gI    SA.sparse(I, size(Dv_gI, 1), size(Dv_gI, 1))]
-        # # M = Symmetric(hcat([M1; M2], SA.spzeros(size(M1, 1) + size(M2, 1),
-        # #     size(M2, 1))), :L)
-        # # sol = -(M \ Vector(Δf)) # no sparse LdL' solver yet in Julia
-        # # sol = -(M \ Δf)
-        # M1_diag = SA.spdiagm(diag(M1))
-        # M = [M1 + M1' - M1_diag  M2';
-        #      M2                  SA.spzeros(size(M2, 1), size(M2, 1))]
-        # sol = -(lu(M) \ Vector(Δf))
-        # # Split step to the parts of each variable
-        # ind_start, ind_end = 1, dim_p*(n_points-2)
-        # Δv = sol[ind_start:ind_end]
-        # ind_start, ind_end = ind_end+1, ind_end+(n_con*(n_points-2))
-        # Δs = sol[ind_start:ind_end]
-        # ind_start, ind_end = ind_end+1, ind_end+(2*n*(n_points-2))
-        # Δdual_pf = sol[ind_start:ind_end]
-        # ind_start, ind_end = ind_end+1, ind_end+(n_points-2)
-        # Δy = sol[ind_start:ind_end]
-        # ind_start, ind_end = ind_end+1, ind_end+(n_con*(n_points-2))
-        # Δz = sol[ind_start:ind_end]
-
-        # Full Newton step
-        # Build Newton matrix in block tridiagonal form. A_k holds the diagonal blocks
-        ∇²pk_L = [SA.blockdiag(D²u_gI[k], D²x_gI_pf[k]) for k = 1:(n_points-2)]
-        Dpk_cE_pf = [hcat(Du_cE_pf[k], Dx_cE_pf[k]) for k = 1:(n_points-2)]
-        Dv_cE_pf = SA.blockdiag(Dpk_cE_pf...)
-        A_k = [[SA.blockdiag(∂²J_∂pj∂pj[k] + ∂²ycE_∂pj∂pj[k] + ∇²pk_L[k],
-                    SA.spdiagm(z_k[k] ./ s_k[k]));
-                Dpk_cE_pf[k] SA.spzeros(2*n, n_con);
-                Dpk_gI[k]    SA.sparse(I, n_con, n_con)]
-                for k = 1:(n_points-2)]
-        A_k = [hcat(A_k[k], SA.spzeros(size(A_k[k], 1), 2*n + n_con))
-            for k = 1:(n_points-2)]
-        A_k = [[[∂cj_∂pj[k]'; SA.spzeros(n_con + 2*n + n_con, 1)] A_k[k]]
-                for k = 1:(n_points-2)]
-        A_k = [[SA.spzeros(1, dim_p + n_con + 2*n + n_con + 1);
-                A_k[k]] for k = 1:(n_points-2)]
-        # B_k holds the off-diagonal blocks
-        B_k = [[SA.spzeros(1, 1) -∂cj_∂pjm1[k];
-                -∂cj_∂pjm1[k]'   -(∂²J_∂pjm1∂pj[k] + ∂²ycE_∂pjm1∂pj[k])]
-                # # decouple the Hessians
-                # -∂cj_∂pjm1[k]'   -0*(∂²J_∂pjm1∂pj[k] + ∂²ycE_∂pjm1∂pj[k])]
-                for k = 1:(n_points-3)]
-        B_k = [[B_k[k] SA.spzeros(1 + dim_p, n_con + 2*n + n_con);
-                SA.spzeros(n_con + 2*n + n_con, 1 + dim_p + n_con + 2*n + n_con)]
-                for k = 1:(n_points-3)]
-        # Build lower triangular part of the full Newton matrix M. Recall that for the
-        # diagonal blocks A_k we're only storing the lower triangular part.
-        dim_block = size(A_k[1], 1)
-        M = SA.blockdiag(A_k...) +
-            [SA.spzeros(dim_block, dim_block*(n_points-2));
-             SA.blockdiag(B_k...) SA.spzeros(dim_block*(n_points-3), dim_block)]
+        # Only neighboring control coordinates contribute path curvature.
+        spacing_curvature = [2*wk[k]*(y[k] - y[k-1]) for k in 2:n_points]
+        edge_curvature = objective_curvature + spacing_curvature
+        node_curvature = [(objective_curvature[k] + objective_curvature[k+1]) +
+                          (spacing_curvature[k] + spacing_curvature[k+1]) for k in 1:n_points-2]
+        Dpk_cE_pf = [hcat(Du_cE_pf[k], Dx_cE_pf[k]) for k in 1:n_points-2]
+        M = _assemble_path_kkt(D²u_gI, D²x_gI_pf, Dpk_cE_pf, Dpk_gI, ∂cj_∂pj, ∂cj_∂pjm1,
+            node_curvature, edge_curvature, z_k, s_k, dim_u, 2*n)
         # Build mismatch vector for Newton step
         ∇pk_L = map((k) -> ∇v_L[(k*dim_p+1):((k+1)*dim_p)], 0:(n_points-3))
         Δf_k = [[ck[k]; ∇pk_L[k]; z_k[k] - μ ./ s_k[k]; cE_pf[k]; gI[k] + s_k[k]]
             for k = 1:(n_points-2)]
         # Build Newton matrix and compute step
-        M = M + M' - SA.spdiagm(diag(M))
-        # sol = -(Symmetric(M) \ vcat(Δf_k...)) # no sparse symmetric solver yet in Julia
-        sol = -(lu(M) \ Vector(vcat(Δf_k...)))
+        step, previous_factor = _solve_path_kkt(M, Vector(vec(vcat(Δf_k...))),
+            dim_block, dim_u + 1, kkt_solver, previous_factor, n_con)
+        sol = -step
         # Split step to the parts of each variable
         ind_start, ind_end = 1, 1
         Δy = vcat([sol[(k*dim_block+ind_start):(k*dim_block+ind_end)]
@@ -1050,7 +914,7 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
             dir_fk += Δpk[k+1]' * ∂J_∂pk[k+1]
             dir_fk += Δsk[k+1]' * (-μ ./ s_k[k+1])
         end
-        dir_cE_pf = Dv_cE_pf * Δv
+        dir_cE_pf = reduce(vcat, [J * dp for (J, dp) in zip(Dpk_cE_pf, Δpk)])
         dir_cE_path = Dv_cE * Δv
         # Update nu
         c_pred = s_step * (norm(cE_pf_vec, 1) + norm(ck, 1)) # predicted constraint decrease
