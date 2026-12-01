@@ -164,6 +164,20 @@ function nine_bus()
         median([SP.certify_path(case,run.restored).seconds for _ in 1:5]))
     @printf("9-bus solver with all gates and retry median: %.4f s\n",
         median([@elapsed(gated()) for _ in 1:5]))
+    repaired = SP.repair_path_mesh(case,run.restored,ts;max_added_points=0)
+    @test repaired.status == repaired.speed.status == repaired.certificate.opf.status == :certified
+    @test repaired.tvec == ts && repaired.certified_additional == 0
+    @test SP.certify_path(case,repaired.path;arithmetic=:exact).status == :certified
+    @test all(==(first(repaired.speed.squared_speeds)),repaired.speed.squared_speeds)
+    @test SP.path_speed_certificate(run.restored,ts,2,20).status == :violated
+    for (label,action) in (
+            ("exact speed check",()->SP.path_speed_certificate(repaired.path,ts,2,20)),
+            ("OPF check on corrected path",()->SP.certify_path(case,repaired.path)),
+            ("joint check on corrected path",()->SP.certify_timed_path(case,repaired.path,ts)),
+            ("repair OPF-feasible restoration",()->SP.repair_path_mesh(case,run.restored,ts;max_added_points=0)))
+        action()
+        @printf("9-bus %s median: %.3f ms\n",label,1000median([@elapsed(action()) for _ in 1:7]))
+    end
 end
 
 @testset "Binary64 enclosures against exact arithmetic" begin
@@ -183,6 +197,32 @@ end
     tiny = nextfloat(0.)
     @test encloses(SP.TubeBound(tiny)/2,[SP.TubeExact(tiny)/2])
     @test_throws SP.TubePrecisionLoss SP.TubeBound(floatmax())*2
+    for x in (big(1)//3,-big(1)//10^8,big(1)//(big(2)^1200),big(1)//2)
+        @test encloses(SP.TubeBound(x),[x])
+    end
+end
+
+@testset "Prescribed times and literal equality" begin
+    case = SP.load_case(casefile("case2_tube"),[2,4])
+    times = [0//1,1//4,1//1]
+    _,seed = SP.get_straight_line_path(case,[.8,1.04],[1.2,1.04],Float64.(times))
+    knots = SP.TubeExact.(reshape(seed,6,:))
+    knots[1,:] = [4//5,9//10,6//5]
+    result = SP.repair_path_mesh(case,vec(knots),times;max_added_points=0,preserve_waypoints=true)
+    @test result.status == :certified && result.tvec == times
+    @test result.speed.squared_speeds == fill(4//25,2)
+    knots[1,2] += (big(1)//2)^80  # invisible to a binary64 tolerance check
+    result = SP.repair_path_mesh(case,vec(knots),times;max_added_points=0,preserve_waypoints=true)
+    @test result.certificate.opf.status == :certified && result.reason == :constant_speed
+    @test SP.certify_timed_path(case,vec(knots),times).reason == :constant_speed
+    @test isnothing(result.path) && isnothing(result.constant_speed_tvec)
+    # Equal reduced displacements can have different physical control lengths under a scaled embedding.
+    mapped = SP.load_case(casefile("case2_tube"),[2,4],[2. 0.;0. 1.],[0.,0.])
+    directions = [0. 1. 1.;0. 0. 1.]
+    metric = SP.control_metric(mapped)
+    @test SP.path_speed_certificate(vec(directions),[0,1,2],2,2,metric).squared_speeds == [4,1]
+    corrected = SP.equal_speed_controls(vec(directions),[0,1,2],2,2,16,metric)
+    @test SP.path_speed_certificate(corrected,[0,1,2],2,2,metric).status == :certified
 end
 
 @testset "Movable and fixed waypoint counts" begin
@@ -199,11 +239,35 @@ end
     short = SP.repair_path_mesh(case,v,ts;max_added_points=0,preserve_waypoints=true)
     @test short.reason == :point_budget && isnothing(short.path) && isnothing(short.certified_additional)
     fixed = SP.repair_path_mesh(case,v,ts;max_added_points=1,preserve_waypoints=true)
-    @test fixed.certified_additional == 1 && fixed.tvec == [0.,1/3,.5,2/3,1.]
-    @test fixed.minimum_proved && fixed.fixed_lower_bound == 1
-    @test SP.certify_path(case,fixed.path;arithmetic=:exact).status == :certified
-    @test reshape(fixed.path,6,:)[:,[1,2,4,5]] == reshape(v,6,:)
-    @test all(>(0),diff(fixed.constant_speed_tvec))
+    @test fixed.reason == :constant_speed && isnothing(fixed.path) && isnothing(fixed.certified_additional)
+    @test fixed.fixed_lower_bound >= 2
+    literal_three = SP.repair_path_mesh(case,v,ts;max_added_points=3,preserve_waypoints=true)
+    @test literal_three.status == :certified ?
+        SP.certify_timed_path(case,literal_three.path,literal_three.tvec).status == :certified :
+        literal_three.status == :unresolved && isnothing(literal_three.path)
+    println("two-bus binary64 pinned, budget 3: ",literal_three.status," (",literal_three.reason,")")
+    @test fixed.certificate.opf.status == :certified && fixed.speed.status == :violated
+    @test isnothing(fixed.constant_speed_tvec) && !fixed.minimum_proved
+    @test free.constant_speed_tvec == ts && free.speed.status == :certified
+    @test reshape(free.path,6,:)[:,[1,end]] == reshape(v,6,:)[:,[1,end]]
+    # Exact thirds and decimal setpoints are different inputs from their binary approximations.
+    # Every original interval has the same chord speed; a strict detour requires splitting all three.
+    rational_grid = [0//1,1//3,2//3,1//1]
+    rational_knots = SP.TubeExact.(reshape(v,6,:))
+    rational_knots[1,:] = [2//5,4//5,6//5,8//5]
+    pinned(budget) = SP.repair_path_mesh(case,vec(rational_knots),rational_grid;
+                                         max_added_points=budget,preserve_waypoints=true)
+    @test isnothing(pinned(1).path)
+    limited = pinned(2)
+    @test isnothing(limited.path) && limited.fixed_lower_bound == 3
+    detour = pinned(3)
+    @test detour.status == :certified && detour.minimum_proved && detour.certified_additional == 3
+    @test reshape(detour.path,6,:)[:,1:2:end] == rational_knots
+    @test detour.tvec == collect(0//1:1//6:1//1)
+    @test all(==(first(detour.speed.squared_speeds)),detour.speed.squared_speeds)
+    @test SP.certify_path(case,detour.path;arithmetic=:exact).status == :certified
+    @printf("two-bus exact thirds pinned three-addition repair: %.3f ms\n",
+            1000median([@elapsed(pinned(3)) for _ in 1:5]))
     # The same two free controls embedded in three specified bus quantities.
     mapped = SP.load_case(casefile("case2_tube"),[2,3,4],[1. 0.;0. 0.;0. 1.],[0.,1.,0.])
     _, mapped_path = SP.get_straight_line_path(mapped,[-.6,1.],[.6,1.],ts)
@@ -247,10 +311,26 @@ end
     @test report[].selected == :none && isinf(rejected[2]) && isnan(rejected[4])
     for keep in (false,true)
         metrics = run_case(casefile("case2_tube");endpoints...,max_added_points=1,preserve_waypoints=keep)
-        @test report[].selected == :repaired && isfinite(metrics[4])
-        @test report[].repair.certified_additional == Int(keep) && report[].repair.minimum_proved
+        if keep
+            @test report[].selected == :none && isinf(metrics[2]) && isnan(metrics[4])
+        else
+            @test report[].selected == :repaired && isfinite(metrics[4])
+            @test report[].repair.certified_additional == 0 && report[].repair.minimum_proved
+        end
     end
     metrics = run_case(casefile("case9dongchan");certificates=report)
     @test report[].selected == :restored && report[].restoration.status == :certified
     @test report[].optimization.status == :violated && isfinite(metrics[4])
+    pinned9 = run_case(casefile("case9dongchan");certificates=report,max_added_points=0,preserve_waypoints=true)
+    @test report[].selected == :none && isinf(pinned9[2]) && isnan(pinned9[4])
+    @test isfinite(run_case(casefile("case9dongchan");certificates=report,max_added_points=0)[4])
+    @test report[].selected == :repaired && report[].repair.speed.status == :certified
+    driver_samples = Dict(false=>Float64[],true=>Float64[])
+    for i in 1:7, adaptive in (isodd(i) ? (true,false) : (false,true))
+        metrics = run_case(casefile("case9dongchan");certificates=report,max_added_points=adaptive ? 0 : nothing)
+        push!(driver_samples[adaptive],1000metrics[5]) # solver stages only, as timed by run_case
+    end
+    @printf("9-bus driver: OPF-only %.3f ms, joint adaptive %.3f ms, paired overhead %.3f ms\n",
+            median(driver_samples[false]),median(driver_samples[true]),
+            median(driver_samples[true].-driver_samples[false]))
 end

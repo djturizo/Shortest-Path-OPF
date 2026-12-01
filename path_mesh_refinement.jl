@@ -1,3 +1,5 @@
+include("path_speed.jl")
+
 """
     repair_path_mesh(case, v, tvec; max_added_points=8, preserve_waypoints=false,
                      u0=case.qc_data.u0, deadline=Inf, μ_large=0.0125, μ=1e-5)
@@ -6,15 +8,109 @@ Try to repair a packed path after certification. Movable interior knots get a
 same-mesh solve first. If an edge still has a proved interior violation, add
 one movable knot there, warm-start the solver, and certify again. With
 `preserve_waypoints=true`, only inserted knots can move. A successful count
-is constructive. A failure to find a path is inconclusive about other routes.
+is constructive. The returned controls satisfy the global speed equality
+exactly on the returned grid, which retains every prescribed time. A failure
+to find a path is inconclusive about other routes.
 """
 function repair_path_mesh(case::TestCase,v,tvec; max_added_points::Int=8,
         preserve_waypoints::Bool=false,u0=case.qc_data.u0,deadline=Inf,
         μ_large=0.0125,μ=1e-5)
+    proposal = _opf_mesh_proposal(case,v,tvec;max_added_points,preserve_waypoints,
+                                  u0,deadline,μ_large,μ)
+    du = isnothing(case.Q) || isnothing(case.u_center) ? length(case.ind_u) : size(case.Q,2)
+    width = du+2case.qc_data.n
+    metric = control_metric(case)
+    lower_bound = proposal.fixed_lower_bound
+    if preserve_waypoints && all(isfinite,v) && time() < deadline
+        chord_speeds = path_speed_certificate(v,tvec,du,width,metric).squared_speeds
+        fastest = maximum(chord_speeds)
+        # A fixed interval whose chord is too slow must gain a vertex.
+        # A proved detour on a fastest chord forces every interval to split.
+        crossings = [searchsortedfirst(tvec,a.grid_start) for a in proposal.attempts
+                     if a.stage == :fixed_edge && a.mesh.action == :repair_edge]
+        lower_bound = any(k->chord_speeds[k]==fastest,crossings) ? length(chord_speeds) :
+                      max(lower_bound,count(<(fastest),chord_speeds))
+    end
+    if proposal.status != :certified
+        opf = proposal.certificate
+        return (;proposal...,fixed_lower_bound=lower_bound,constant_speed_tvec=nothing,speed=nothing,
+                certificate=(;opf...,opf,speed=nothing))
+    end
+    grid = proposal.tvec
+    path = proposal.path
+    # Numerical optimizers can round exact inputs. Restore all prescribed knots
+    # before checking either the returned geometry or its velocities.
+    slots = [searchsortedfirst(grid,t) for t in tvec]
+    all(k -> slots[k] <= length(grid) && grid[slots[k]] == tvec[k], eachindex(tvec)) ||
+        error("internal repair omitted a prescribed time")
+    locked = preserve_waypoints ? eachindex(tvec) : (firstindex(tvec),lastindex(tvec))
+    stored = reshape(v,width,:)
+    proposed = reshape(path,width,:)
+    if any(k->proposed[:,slots[k]] != stored[:,k],locked)
+        proposed = TubeExact.(proposed)
+        for k in locked
+            proposed[:,slots[k]] = stored[:,k]
+        end
+        path = vec(proposed)
+    end
+    opf = path === proposal.path ? proposal.certificate : certify_path(case,path;u0,deadline)
+    speed = path_speed_certificate(path,grid,du,width,metric)
+    proof = timed_certificate(opf,speed)
+    added = proposal.added
+    if proof.status != :certified && (!preserve_waypoints || length(tvec) == 2) && time() < deadline
+        for bits in (16,28)
+            time() >= deadline && break
+            candidate = equal_speed_controls(path,grid,du,width,bits,metric)
+            isnothing(candidate) && continue
+            speed = path_speed_certificate(candidate,grid,du,width,metric)
+            opf = certify_path(case,candidate;u0,deadline)
+            proof = timed_certificate(opf,speed)
+            push!(proposal.attempts,(;stage=:equal_speed,points=length(grid),
+                  status=proof.status,opf=opf.status,speed=speed.status))
+            if proof.status == :certified
+                path = candidate
+                break
+            end
+        end
+    elseif proof.status != :certified && preserve_waypoints && time() < deadline
+        original_speed = path_speed_certificate(v,tvec,du,width,metric)
+        if original_speed.status == :certified && lower_bound > 0
+            # A strict detour requires greater speed than the original chords.
+            # Every pinned interval must then acquire at least one new vertex.
+            lower_bound = length(tvec)-1
+            if max_added_points >= lower_bound
+                extension = repeat_pinned_detour(case,proposal,v,TubeExact.(tvec),
+                                                 du,width,max_added_points,u0,deadline,metric)
+                if !isnothing(extension)
+                    added,grid,path = extension.added,extension.tvec,extension.path
+                    speed = path_speed_certificate(path,grid,du,width,metric)
+                    opf = certify_path(case,path;u0,deadline)
+                    proof = timed_certificate(opf,speed)
+                    push!(proposal.attempts,(;stage=:match_pinned_speeds,points=length(grid),
+                          status=proof.status,opf=opf.status,speed=speed.status))
+                end
+            end
+        end
+    end
+    if proof.status == :certified
+        reason = path === v ? :already_feasible : :feasible
+        return (;proposal...,reason,path,tvec=grid,added,certified_additional=added,
+                fixed_lower_bound=lower_bound,minimum_proved=added==0 || added==lower_bound,
+                certificate=proof,speed,constant_speed_tvec=grid)
+    end
+    reason = time() >= deadline ? :deadline : proof.reason
+    return (;proposal...,status=:unresolved,reason,path=nothing,tvec=grid,added,
+            fixed_lower_bound=lower_bound,certificate=proof,speed,
+            constant_speed_tvec=nothing,minimum_proved=false,certified_additional=nothing)
+end
+
+function _opf_mesh_proposal(case::TestCase,v,tvec;max_added_points,preserve_waypoints,
+                            u0,deadline,μ_large,μ)
     max_added_points >= 0 || throw(ArgumentError("negative control-point budget"))
-    ts = Float64.(collect(tvec))
-    length(ts)>=2 && all(isfinite,ts) && all(>(0),diff(ts)) ||
+    length(tvec)>=2 && all(isfinite,tvec) ||
         throw(ArgumentError("the path mesh must be strictly increasing"))
+    ts = TubeExact.(collect(tvec))
+    all(>(0),diff(ts)) || throw(ArgumentError("the path mesh must be strictly increasing"))
     du = isnothing(case.Q) || isnothing(case.u_center) ? length(case.ind_u) : size(case.Q,2)
     width = du+2case.qc_data.n
     length(v)==width*length(ts) || throw(DimensionMismatch("packed path and mesh disagree"))
@@ -22,16 +118,7 @@ function repair_path_mesh(case::TestCase,v,tvec; max_added_points::Int=8,
     fixed_lower_bound = preserve_waypoints ? 0 : nothing
     history = NamedTuple[]
     function result(status,reason,path,grid,proof)
-        arc_grid = nothing
-        if status == :certified
-            lengths = mesh_edge_lengths(path,du,width)
-            if all(>(0),lengths)
-                fractions = vcat(0.,cumsum(lengths))
-                arc_grid = first(grid) .+ (last(grid)-first(grid)).*(fractions./last(fractions))
-                arc_grid[1],arc_grid[end] = first(grid),last(grid)
-            end
-        end
-        return (;status,reason,path,tvec=grid,constant_speed_tvec=arc_grid,added,
+        return (;status,reason,path,tvec=grid,added,
             certified_additional=status == :certified ? added : nothing,fixed_lower_bound,
             minimum_proved=status == :certified && (added == 0 || added == fixed_lower_bound),
             iterations,preserve_waypoints,
@@ -55,7 +142,9 @@ function repair_path_mesh(case::TestCase,v,tvec; max_added_points::Int=8,
             time() >= deadline && return result(:unresolved,:deadline,nothing,grid,proof)
             # The two endpoints stay fixed in every solve for this region.
             if length(grid)>2
-                scale = (grid .- first(grid))./(last(grid)-first(grid))
+                scale = Float64.((grid .- first(grid))./(last(grid)-first(grid)))
+                all(>(0),diff(scale)) || return result(:unresolved,:mesh_resolution,nothing,grid,proof)
+                path = Float64.(path)
                 a,b = path[1:du],path[end-width+1:end-width+du]
                 if a == b
                     constant_path = repeat(path[1:width],length(grid))
@@ -107,7 +196,7 @@ function repair_path_mesh(case::TestCase,v,tvec; max_added_points::Int=8,
             added < max_added_points || return result(:unresolved,:point_budget,nothing,grid,proof)
             time() >= deadline && return result(:unresolved,:deadline,nothing,grid,proof)
             k,t = proof.edge,proof.parameter
-            newtime = (1-t)*grid[k]+t*grid[k+1]
+            newtime = grid[k]+TubeExact(t)*(grid[k+1]-grid[k])
             grid[k]<newtime<grid[k+1] || return result(:unresolved,:mesh_resolution,nothing,grid,proof)
             points = reshape(path,width,:)
             predictor = (1-t)*points[:,k]+t*points[:,k+1]

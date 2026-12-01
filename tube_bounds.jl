@@ -13,6 +13,16 @@ struct TubeBound <: Real
 end
 TubeBound(x::Float64) = TubeBound(x,x)
 TubeBound(x::TubeBound) = x
+function TubeBound(x::Rational)
+    y = Float64(x)
+    isfinite(y) || throw(TubePrecisionLoss())
+    exact_y = Rational{BigInt}(y)
+    exact_y == x && return TubeBound(y)
+    lo,hi = exact_y < x ? (y,nextfloat(y)) : (prevfloat(y),y)
+    bound = TubeBound(lo,hi)
+    Rational{BigInt}(lo) <= x <= Rational{BigInt}(hi) || throw(TubePrecisionLoss())
+    return bound
+end
 TubeBound(x::Union{Bool,Int}) = -2^53 <= x <= 2^53 ? TubeBound(Float64(x)) :
     TubeBound(prevfloat(Float64(x)),nextfloat(Float64(x)))
 # The fast verifier is called only on binary64 input vectors and model data.

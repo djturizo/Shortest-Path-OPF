@@ -21,7 +21,9 @@ reports[].selected  # e.g. :restored
 
 For an existing packed path, call `SP.certify_path(case, v; u0)` with the same base controls used in the solve. The report gives `:certified`, `:violated`, or `:unresolved`. A proved violation includes the edge, local parameter, constraint row and a positive residual lower bound. The default uses outward-rounded binary64 intervals and can retry inconclusive arithmetic with exact rationals within the remaining budget. Use `arithmetic=:exact` to request exact arithmetic directly.
 
-Set `max_added_points` in `run_case` to enable repair after a proved violation. With free waypoints, repair first tries repositioning existing knots. With `preserve_waypoints=true`, it counts distinct original edges that provably need an insertion and retains the original waypoints. `reports[].repair` records the attempts, the number of added knots in a certified result, and whether that count is provably minimal. [Point-count estimates and the two-bus example](docs/path_mesh_refinement.md)
+Set `max_added_points` in `run_case` to require both continuous OPF feasibility and exact global constant speed on the prescribed grid. Use `max_added_points=0` to allow only existing knots to move. In adaptive mode every retained candidate, including a restoration, must pass both checks. `reports[].repair.path` and `.tvec` carry the certified controls and times. `reports[].repair.speed.squared_speeds` gives the exact squared speed of every action. With `preserve_waypoints=true`, repair keeps the original operating points and their times. [Point counts, proof and timings](docs/path_mesh_refinement.md)
+
+To check a specific path and schedule without running the optimizer, use `SP.certify_timed_path(case, v, tvec; u0)`. It accepts the exact rational controls returned by repair.
 
 Run the two-bus and nine-bus tests and warm timings from the repository root.
 
@@ -29,7 +31,7 @@ Run the two-bus and nine-bus tests and warm timings from the repository root.
 julia --project=. --startup-file=no -t 1 scripts/path_tube_selftest.jl
 ```
 
-On the paper's 9-bus obstacle case (nine interior knots), one complete check of the accepted path took **10.6 ms**. Exact rational checking of the identical path took **486–515 ms**. The verifier split the ten original edges 22 times to cover all of them. The solver kept its original nine interior knots.
+For the OPF-only baseline on the paper's 9-bus obstacle case (nine interior knots), one complete check of the accepted path took **10.6 ms**. Exact rational checking of the identical path took **486–515 ms**. The verifier split the ten original edges 22 times to cover all of them. The solver kept its original nine interior knots.
 
 Across two warm benchmark runs on a Ryzen 5 7600X3D with Julia 1.12.4 and one Julia/BLAS thread, the nodal solve took **137–150 ms** and the solver with certification and its centering retry took **193–194 ms**. The paired differences were **43 and 57 ms**. Timings exclude case loading and compilation. Each run reports medians of seven alternating calls per arithmetic backend and five full solves per setting. Tight operating limits and poorly conditioned power flows can require more subdivisions.
 

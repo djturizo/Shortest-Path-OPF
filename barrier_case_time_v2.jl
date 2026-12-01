@@ -161,7 +161,9 @@ function run_case(case_dir::String;
         # to deliver a certified candidate, and report the fallback separately.
         if isnothing(v)
             v = v0
-            @warn "Retaining the certified restoration path" optimization_flag=exit_flag
+            if isnothing(max_added_points)
+                @warn "Retaining the certified restoration path" optimization_flag=exit_flag
+            end
         end
     else
         # If 'beta < tol_inner' then the straight line is feasible. Otherwise a feasible path
@@ -170,22 +172,37 @@ function run_case(case_dir::String;
     end
     repair = nothing
     selected_repair = false
-    target = if !found_feasible && !isnothing(restoration_cert[]) && restoration_cert[].status == :violated
-        v0
-    elseif !isnothing(optimization_cert[]) && optimization_cert[].status == :violated
-        rejected_candidate[]
-    end
-    if !isnothing(max_added_points) && !isnothing(target)
-        repair = SP.repair_path_mesh(case_data,target,tvec;u0,max_added_points,preserve_waypoints,
-            μ_large,μ)
-        total_iter += repair.iterations
-        if repair.status == :certified && (!found_feasible ||
-                sum(SP.mesh_edge_lengths(repair.path,dim_u,dim_p)) < sum(SP.mesh_edge_lengths(v,dim_u,dim_p)))
-            v = repair.path
-            tvec = repair.tvec
+    if !isnothing(max_added_points)
+        # The adaptive driver admits only candidates with BOTH certificates,
+        # including an incumbent retained after the final optimizer fails.
+        candidates = Any[]
+        found_feasible && push!(candidates,v)
+        if !isnothing(restoration_cert[]) && restoration_cert[].status in (:certified,:violated) &&
+                !any(x->x === v0,candidates)
+            push!(candidates,v0)
+        end
+        isnothing(rejected_candidate[]) || push!(candidates,rejected_candidate[])
+        found_feasible = false
+        best_length = Inf
+        for candidate in candidates
+            trial = SP.repair_path_mesh(case_data,candidate,tvec;u0,max_added_points,
+                preserve_waypoints,μ_large,μ)
+            total_iter += trial.iterations
+            isnothing(repair) && (repair = trial)
+            trial.status == :certified || continue
+            distance = sum(SP.mesh_edge_lengths(trial.path,dim_u,dim_p))
+            if !found_feasible || distance < best_length
+                best_length = distance
+                repair = trial
+                found_feasible = true
+            end
+        end
+        if found_feasible
+            # Metrics are numerical summaries. The exact path and grid are in repair.
+            v = Float64.(repair.path)
+            tvec = Float64.(repair.tvec)
             n_points = length(tvec)
             K = n_points-2
-            found_feasible = true
             selected_repair = true
             exit_flag = nothing
         end

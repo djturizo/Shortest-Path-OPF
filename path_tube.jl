@@ -207,7 +207,7 @@ end
 
 function _certify_arithmetic(case,v,u0,max_depth,max_boxes,deadline,arithmetic)
     arithmetic in (:auto,:exact) || throw(ArgumentError("arithmetic must be :auto or :exact"))
-    if arithmetic == :exact || !(v isa AbstractVector{Float64}) ||
+    if arithmetic == :exact || !(v isa Union{AbstractVector{Float64},AbstractVector{<:Rational}}) ||
             eltype(u0) != Float64 || get_zero_subnormals()
         return _certify_tube(TubeExact,case,v,u0,max_depth,max_boxes,deadline)
     end
