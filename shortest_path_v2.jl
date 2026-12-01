@@ -57,6 +57,7 @@ end
 
 mutable struct CaseFunctions
     case
+    u0
     point_oracle
     path_oracle
     f_obj
@@ -68,6 +69,9 @@ mutable struct CaseFunctions
     opf_x_c
 end
 
+
+include("path_tube.jl")
+include("path_mesh_refinement.jl")
 
 function get_endpoints(mpc, case_data, tol_inner, rng)
     # # Compute start point as the solution of the minimum loss problem
@@ -523,10 +527,12 @@ function make_functions(case::TestCase, tol_const::Union{Float64,Vector{Float64}
         end
     end
 
+    # Pack the free coordinates of an affine control subspace in each knot.
+    dim_controls = isnothing(Q) || isnothing(u_center) ? n_u : size(Q,2)
     # Objective function
     function f_obj(pk, wk)
         n_points = length(pk)
-        sd2k = [wk[k]*norm(view(pk[k], 1:n_u) - view(pk[k-1], 1:n_u), 2)^2 for k = 2:n_points]
+        sd2k = [wk[k]*norm(view(pk[k], 1:dim_controls) - view(pk[k-1], 1:dim_controls), 2)^2 for k = 2:n_points]
         prepend!(sd2k, [0.0])
         output = sd2k[end]
         kmax = n_points - 1
@@ -536,7 +542,7 @@ function make_functions(case::TestCase, tol_const::Union{Float64,Vector{Float64}
         return output/kmax
     end
 
-    out = CaseFunctions(case, point_oracle, path_oracle, f_obj, n_u, n, n_opf_u, n_opf_x,
+    out = CaseFunctions(case, u0, point_oracle, path_oracle, f_obj, dim_controls, n, n_opf_u, n_opf_x,
         opf_u.c, opf_x.c)
     return relax_constraints!(out, tol_const)
 end
@@ -593,7 +599,50 @@ end
 
 function get_feasible_path(case::TestCase, u_start, u_end, tvec,
     tol_outer=1e-3, tol_inner=1e-6, tol_pf=1e-8, iter_max=100,
-    iter_max_pf=20, μ_large=1e-2, nu_0=1e-6, u0=nothing, save_hist=false)
+    iter_max_pf=20, μ_large=1e-2, nu_0=1e-6, u0=nothing, save_hist=false;
+    deadline=Inf, certificate=nothing)
+    isnothing(certificate) || (certificate[] = nothing)
+    base = isnothing(u0) ? case.qc_data.u0 : u0
+    v,beta,hist,bhist,data,iters = _nodal_feasible_path(case,u_start,u_end,tvec,
+        tol_outer,tol_inner,tol_pf,iter_max,iter_max_pf,μ_large,nu_0,base,save_hist;
+        deadline)
+    if isfinite(beta) && beta < tol_inner
+        proof = certify_path(case,v;u0=base,deadline)
+        # A converged homotopy can leave corners too close to a curved limit.
+        # Give a restored candidate one centering solve before rejecting it.
+        # The straight-line shortcut still exposes any between-node violation.
+        if proof.status != :certified && !isnothing(data) && time() < deadline
+            f = make_functions(case,tol_inner,tol_pf,iter_max_pf,base)
+            trial,flag,trial_hist,trial_data,steps = _nodal_shortest_path(f,tvec,v;
+                tol_outer,iter_max,μ=4μ_large,nu_0,save_hist,deadline)
+            iters += steps
+            if !isnothing(trial) && flag >= 0
+                retry = certify_path(case,trial;u0=base,deadline)
+                proof = (;retry...,previous=proof)
+                v = trial
+                data = trial_data
+                relax_constraints!(f,0.)
+                points = collect(eachcol(reshape(v,:,length(tvec))))
+                beta = maximum(maximum,f.path_oracle(f,points)[1])
+                if save_hist
+                    push!(hist,trial_hist)
+                    push!(bhist,beta)
+                end
+            end
+        end
+        isnothing(certificate) || (certificate[] = proof)
+        # Existing callers use beta < tol_inner as their success predicate.
+        proof.status == :certified || (beta = Inf)
+    elseif !isfinite(beta)
+        beta = Inf
+    end
+    return v,beta,hist,bhist,data,iters
+end
+
+function _nodal_feasible_path(case::TestCase, u_start, u_end, tvec,
+    tol_outer=1e-3, tol_inner=1e-6, tol_pf=1e-8, iter_max=100,
+    iter_max_pf=20, μ_large=1e-2, nu_0=1e-6, u0=nothing, save_hist=false;
+    deadline=Inf, initial_path=nothing)
     if typeof(u0) <: Nothing
         # No input given
         u0 = case.qc_data.u0
@@ -609,7 +658,14 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
 
     # Make uniformly spaced line in the space of u as starting path. The components in x are
     # are determined by solving the power flow
-    pk_0, v0 = get_straight_line_path(case, u_start, u_end, tvec, tol_pf, iter_max_pf, u0)
+    if isnothing(initial_path)
+        pk_0, v0 = get_straight_line_path(case, u_start, u_end, tvec, tol_pf, iter_max_pf, u0)
+    else
+        v0 = copy(initial_path)
+        pk_0 = collect(eachcol(reshape(v0,dim_p,n_points)))
+        first(pk_0)[1:dim_u] == u_start && last(pk_0)[1:dim_u] == u_end ||
+            throw(ArgumentError("the warm path must preserve the endpoint controls"))
+    end
 
     # Path vector to array of path points function
     get_pk = (v) -> map((k) -> view(v, (k*dim_p+1):((k+1)*dim_p)),
@@ -638,7 +694,8 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
         iter_max_pf, u0)
     path_data = nothing
     total_iter = 0
-    while beta >= tol_inner
+    while beta >= tol_inner && n_points > 2
+        time() >= deadline && break
         # Previous path data is available to reuse. We must shift the values of gI (stored in
         # 'path_data[1]') to account for the new relaxation parameter
         if !isnothing(path_data) && length(path_data) > 2
@@ -650,9 +707,9 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
 
         # Solve shortest path problem with large penalty
         beta_decrease = (1 - tol_beta) * beta
-        v0, exit_flag, v_hist, path_data, iter = get_shortest_path(case_functions_relaxed,
+        trial, exit_flag, v_hist, path_data, iter = _nodal_shortest_path(case_functions_relaxed,
             tvec, v0; tol_outer, iter_max=iter_max, μ=μ_large, nu_0, save_hist,
-            beta_decrease, beta=(η*beta), path_data)
+            beta_decrease, beta=(η*beta), path_data, deadline)
         total_iter += iter
         if exit_flag == 0
             fullprint("Shortest path optimization did not succeed at this step.")
@@ -660,6 +717,8 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
             @warn "Iteration diverged, feasible path not found."
             break
         end
+        isnothing(trial) && break
+        v0 = trial
         # Compute new relaxation parameter
         beta_prev = deepcopy(beta)
         beta = maximum(eval_path(v0))
@@ -700,9 +759,26 @@ function get_feasible_path(case::TestCase, u_start, u_end, tvec,
 end
 
 
-function get_shortest_path(functions::CaseFunctions, tvec, v0;
+function get_shortest_path(functions::CaseFunctions, tvec, v0; deadline=Inf,
+        certificate=nothing, rejected_candidate=nothing, kwargs...)
+    isnothing(certificate) || (certificate[] = nothing)
+    isnothing(rejected_candidate) || (rejected_candidate[] = nothing)
+    v,flag,hist,data,iters = _nodal_shortest_path(functions,tvec,v0;deadline,kwargs...)
+    if isnothing(v) || flag < 0
+        return nothing,flag,hist,data,iters
+    end
+    proof = certify_path(functions.case,v;u0=functions.u0,deadline)
+    isnothing(certificate) || (certificate[] = proof)
+    if proof.status != :certified
+        isnothing(rejected_candidate) || (rejected_candidate[] = v)
+        return nothing,(proof.reason == :deadline ? -2 : -3),hist,data,iters
+    end
+    return v,flag,hist,data,iters
+end
+
+function _nodal_shortest_path(functions::CaseFunctions, tvec, v0;
     tol_outer=1e-3, alpha_min=1e-2, tol_comp=1e-6, iter_max=100, μ=1e-6,
-    nu_0=1e-6, save_hist=false, beta_decrease=-Inf, beta=nothing, path_data=nothing)
+    nu_0=1e-6, save_hist=false, beta_decrease=-Inf, beta=nothing, path_data=nothing, deadline=Inf)
     # Solver parameters
     c1_armijo = 1e-4
     rho_max = 100.0
@@ -719,6 +795,11 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
     dim_p = dim_u + 2*n
     n_points = length(tvec)
     v = deepcopy(v0)
+    if n_points == 2
+        # There are no free knots. The public caller still certifies the edge.
+        length(v) == 2dim_p || throw(DimensionMismatch("packed path and mesh disagree"))
+        return v, 1, save_hist ? [v] : nothing, nothing, 0
+    end
     pk = map((k) -> v[(k*dim_p+1):((k+1)*dim_p)], 0:(n_points-1))
 
     # Compute problem data
@@ -799,6 +880,10 @@ function get_shortest_path(functions::CaseFunctions, tvec, v0;
     repeat_step = false
     iter = 0
     while iter < iter_max
+        if time() >= deadline
+            exit_flag = -2
+            break
+        end
         if !repeat_step
             z_k = [z[((k-1)*n_con+1):(k*n_con)] for k = 1:(n_points-2)]
             dual_pf_k = [dual_pf[((k-1)*2*n+1):(k*2*n)] for k = 1:(n_points-2)]

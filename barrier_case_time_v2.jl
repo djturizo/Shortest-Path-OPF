@@ -18,7 +18,11 @@ AUTO_RUN = false; # Flag to run a test case automatically on loading
 function run_case(case_dir::String;
     u_start=nothing, u_end=nothing,
     μ=1e-5, μ_large=0.0125, K=9, rng::MersenneTwister=MersenneTwister(),
-    print_str=false, print_K=false, disable_msgs=false)
+    print_str=false, print_K=false, disable_msgs=false,
+    certificates=nothing, max_added_points::Union{Int,Nothing}=nothing,
+    preserve_waypoints::Bool=false)
+    !isnothing(max_added_points) && max_added_points < 0 &&
+        throw(ArgumentError("negative control-point budget"))
     # Parameters
     gamma = 0.1
     tol_outer = 1e-3
@@ -41,7 +45,7 @@ function run_case(case_dir::String;
         mpc = QC.load_case(case_dir)
         case_qc = QC.compute_qc(mpc, !true)
     end
-    if case_dir == "MATPOWER/case9dongchan.m"
+    if basename(case_dir) == "case9dongchan.m"
         # 2D problem for case9-dongchan version
         ind_u = 2:3
         case_data = SP.load_case(case_dir, case_qc, ind_u)
@@ -59,7 +63,7 @@ function run_case(case_dir::String;
     # Get start point as the solution of the minimum loss problem,
     # and end point as solution of the OPF.
     if isnothing(u_start) && isnothing(u_end)
-        if case_dir == "MATPOWER/case9dongchan.m"
+        if basename(case_dir) == "case9dongchan.m"
             # Extreme points for case9-dongchan version
             # println(u0[ind_u])
             u_start = deepcopy(u0)
@@ -126,9 +130,12 @@ function run_case(case_dir::String;
         0:(n_points-1)) # does NOT exclude extreme points
     get_cons_pk = (v) -> map((cons) -> max(cons...),
         path_oracle(case_functions, get_pk(v))[1])
+    restoration_cert = Ref{Any}(nothing)
+    optimization_cert = Ref{Any}(nothing)
+    rejected_candidate = Ref{Any}(nothing)
     v0, beta, v0_hist, _, path_data, total_iter = SP.get_feasible_path(case_data, u_start,
         u_end, tvec, tol_outer, tol_inner, tol_pf, iter_max_inner,
-        iter_max_pf, μ_large, nu_0, u0, true)
+        iter_max_pf, μ_large, nu_0, u0, true; certificate=restoration_cert)
     n_v0 = length(v0_hist)
 
     exit_flag = nothing
@@ -147,16 +154,59 @@ function run_case(case_dir::String;
         # Solve shortest path problem
         v, exit_flag, v_hist, _, iter = SP.get_shortest_path(case_functions,
             tvec, v0; tol_outer,
-            iter_max=iter_max_inner, μ, nu_0, save_hist=true, path_data)
+            iter_max=iter_max_inner, μ, nu_0, save_hist=true, path_data,
+            certificate=optimization_cert,rejected_candidate)
         total_iter += iter
-        found_feasible = true
+        # The restoration was certified. Preserve it when optimization fails
+        # to deliver a certified candidate, and report the fallback separately.
+        if isnothing(v)
+            v = v0
+            @warn "Retaining the certified restoration path" optimization_flag=exit_flag
+        end
     else
         # If 'beta < tol_inner' then the straight line is feasible. Otherwise a feasible path
         # was not found. In either case we set to 'v' the last processed path ,'v0'.
         v = v0
     end
-    #--------------------------------------------------------------------
+    repair = nothing
+    selected_repair = false
+    target = if !found_feasible && !isnothing(restoration_cert[]) && restoration_cert[].status == :violated
+        v0
+    elseif !isnothing(optimization_cert[]) && optimization_cert[].status == :violated
+        rejected_candidate[]
+    end
+    if !isnothing(max_added_points) && !isnothing(target)
+        repair = SP.repair_path_mesh(case_data,target,tvec;u0,max_added_points,preserve_waypoints,
+            μ_large,μ)
+        total_iter += repair.iterations
+        if repair.status == :certified && (!found_feasible ||
+                sum(SP.mesh_edge_lengths(repair.path,dim_u,dim_p)) < sum(SP.mesh_edge_lengths(v,dim_u,dim_p)))
+            v = repair.path
+            tvec = repair.tvec
+            n_points = length(tvec)
+            K = n_points-2
+            found_feasible = true
+            selected_repair = true
+            exit_flag = nothing
+        end
+    end
     t_end = time()
+    if !isnothing(certificates)
+        selected = if !found_feasible
+            :none
+        elseif selected_repair
+            :repaired
+        elseif isnothing(path_data)
+            :straight
+        elseif isnothing(optimization_cert[]) || optimization_cert[].status != :certified
+            :restored
+        elseif exit_flag == 0
+            :feasible_iterate
+        else
+            :optimized
+        end
+        certificates[] = (;selected,restoration=restoration_cert[],optimization=optimization_cert[],repair)
+    end
     # catch; end
     # end
     # statprofilehtml(path="time_test")
@@ -176,7 +226,7 @@ function run_case(case_dir::String;
     pl = sum([norm((pk[i+1] - pk[i])[1:dim_u], p) for i in 1:(length(pk)-1)])
     pl_diff = sum([norm(((pk[i+1] - pk[i]) - (pk0_0[i+1] - pk0_0[i]))[1:dim_u], p)
         for i in 1:(length(pk)-1)])
-    if beta >= tol_inner
+    if !found_feasible
         # Feasible path not found, distance metrics make no sense
         pl0 = NaN
         pl = NaN
@@ -217,8 +267,10 @@ function run_case(case_dir::String;
     # plt.display(p1)
     # plt.savefig("pathlength_plot_v2.pdf")
 
-    max_violation = max(max.(path_oracle(case_functions, pk0_0[2:(n_points-1)])[1]...)...)
-    max_violation_after = max(max.(path_oracle(case_functions, pk[2:(n_points-1)])[1]...)...)
+    metric_nodes = n_points == 2 ? (1:2) : (2:n_points-1)
+    max_violation = maximum(maximum,path_oracle(case_functions,pk0_0[metric_nodes])[1])
+    max_violation_after = found_feasible ?
+        maximum(maximum,path_oracle(case_functions,pk[metric_nodes])[1]) : Inf
     path_diff_pc = 100*pl_diff/pl0
     fobj_diff_pc = 100*(pl-pl0)/pl0
 
@@ -240,7 +292,11 @@ function run_case(case_dir::String;
             prec_1 = (length(test_str) == 4) ? 2 : 1
             test_str = @sprintf "%.2f" fobj_diff_pc
             prec_2 = (length(test_str) == 4) ? 2 : 1
-            if exit_flag == 0
+            if !isnothing(exit_flag) && exit_flag < 0
+                str = @sprintf("\t&%.2E\t&%.1f\t&Restored\t&%.2E\t&%.*f\\%%\t&%.*f\\%%\t",
+                    max_violation, t_end - t_start, max_violation_after, prec_1, path_diff_pc,
+                    prec_2, fobj_diff_pc)
+            elseif exit_flag == 0
                 str = @sprintf("\t&%.2E\t&%.1f\t&No*\t&%.2E\t&%.*f\\%%\t&%.*f\\%%\t",
                     max_violation, t_end - t_start, max_violation_after, prec_1, path_diff_pc,
                     prec_2, fobj_diff_pc)
